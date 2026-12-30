@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,8 +18,18 @@ import (
 type accumKey struct {
 	Email     string
 	Direction string // "upload" or "download"
-	NodeAddr  string // node address (to handle per-node Xray resets independently)
+	NodeID    int    // Panel node ID (each node's Xray resets independently)
 }
+
+// nodeResult is the outcome of polling a single node during one scrape.
+type nodeResult struct {
+	node  panel.Node
+	stats []node.UserStat
+	err   error
+}
+
+// maxConcurrentNodes limits the number of nodes polled in parallel.
+const maxConcurrentNodes = 16
 
 var (
 	downBytesDesc      = prometheus.NewDesc("down_bytes_total", "Bytes sent to the peer", []string{"email"}, nil)
@@ -26,6 +37,11 @@ var (
 	isOnlineDesc       = prometheus.NewDesc("is_online", "Is the peer online", []string{"email"}, nil)
 	scrapeUpDesc       = prometheus.NewDesc("pasarguard_up", "Whether the last scrape was successful", nil, nil)
 	scrapeDurationDesc = prometheus.NewDesc("pasarguard_scrape_duration_seconds", "Duration of the last scrape in seconds", nil, nil)
+
+	nodeLabels        = []string{"node_id", "node"}
+	nodeUpDesc        = prometheus.NewDesc("pasarguard_node_up", "Whether the node is connected in the Panel and answered the stats request", nodeLabels, nil)
+	nodeDownBytesDesc = prometheus.NewDesc("pasarguard_node_user_down_bytes_total", "Bytes sent to the peer through the node", []string{"email", "node_id", "node"}, nil)
+	nodeUpBytesDesc   = prometheus.NewDesc("pasarguard_node_user_up_bytes_total", "Bytes received from the peer through the node", []string{"email", "node_id", "node"}, nil)
 )
 
 // Collector implements prometheus.Collector for PasarGuard metrics.
@@ -37,19 +53,23 @@ type Collector struct {
 	nodeClient      *node.Client
 	onlineThreshold time.Duration
 	scrapeTimeout   time.Duration
+	nodeTimeout     time.Duration
 
+	// mu serializes scrapes: applying node results out of order would look
+	// like a counter reset and count traffic twice.
 	mu           sync.Mutex
 	accumulators map[accumKey]int64 // monotonically increasing totals
 	lastSeen     map[accumKey]int64 // last raw value from Xray
 }
 
 // NewCollector creates a new Collector.
-func NewCollector(panelClient *panel.Client, nodeClient *node.Client, onlineThreshold, scrapeTimeout time.Duration) *Collector {
+func NewCollector(panelClient *panel.Client, nodeClient *node.Client, onlineThreshold, scrapeTimeout, nodeTimeout time.Duration) *Collector {
 	return &Collector{
 		panelClient:     panelClient,
 		nodeClient:      nodeClient,
 		onlineThreshold: onlineThreshold,
 		scrapeTimeout:   scrapeTimeout,
+		nodeTimeout:     nodeTimeout,
 		accumulators:    make(map[accumKey]int64),
 		lastSeen:        make(map[accumKey]int64),
 	}
@@ -62,11 +82,17 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- isOnlineDesc
 	ch <- scrapeUpDesc
 	ch <- scrapeDurationDesc
+	ch <- nodeUpDesc
+	ch <- nodeDownBytesDesc
+	ch <- nodeUpBytesDesc
 }
 
 // Collect performs a synchronous scrape: queries Panel for users/nodes,
 // queries each node for traffic stats, updates accumulators, and emits metrics.
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), c.scrapeTimeout)
 	defer cancel()
@@ -91,56 +117,39 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 
 	slog.Debug("scrape context", "users", len(users), "nodes", len(nodes))
 
-	// 3. Collect per-user stats from each node.
-	// rawByNode[nodeAddr] = []UserStat — each node's Xray resets independently.
-	rawByNode := make(map[string][]node.UserStat)
-	for _, n := range nodes {
-		if n.Status != "connected" {
-			slog.Debug("skipping node", "node", n.Name, "status", n.Status)
-			continue
+	// 3. Poll nodes in parallel. Disabled nodes are ignored.
+	results := c.pollNodes(ctx, nodes)
+
+	// 4. Update accumulators from the nodes that answered.
+	for _, r := range results {
+		up := 1.0
+		if r.node.Status != "connected" || r.err != nil {
+			up = 0
 		}
-		endpoint := node.NodeEndpoint{
-			Address:  fmt.Sprintf("%s:%d", n.Address, n.Port),
-			APIKey:   n.APIKey,
-			ServerCA: n.ServerCA,
+		ch <- prometheus.MustNewConstMetric(nodeUpDesc, prometheus.GaugeValue, up, strconv.Itoa(r.node.ID), r.node.Name)
+
+		for _, s := range r.stats {
+			c.updateAccum(accumKey{Email: s.Email, Direction: "upload", NodeID: r.node.ID}, s.Upload)
+			c.updateAccum(accumKey{Email: s.Email, Direction: "download", NodeID: r.node.ID}, s.Download)
 		}
-		stats, err := c.nodeClient.GetStats(ctx, endpoint)
-		if err != nil {
-			slog.Warn("failed to get stats from node", "node", n.Name, "addr", endpoint.Address, "error", err)
-			continue
-		}
-		slog.Debug("node stats", "node", n.Name, "addr", endpoint.Address, "stats_count", len(stats))
-		for _, s := range stats {
-			slog.Debug("node stat entry", "node", n.Name, "email", s.Email, "upload", s.Upload, "download", s.Download)
-		}
-		rawByNode[n.Address] = stats
 	}
 
-	// 4. Update accumulators and compute per-user totals.
-	c.mu.Lock()
-
+	// Totals include every accumulator, not only the ones refreshed in this
+	// scrape, so an unreachable node does not make the counters go backwards.
 	type emailTotals struct{ upload, download int64 }
 	totals := make(map[string]*emailTotals)
-
-	for nodeAddr, stats := range rawByNode {
-		for _, s := range stats {
-			uploadKey := accumKey{Email: s.Email, Direction: "upload", NodeAddr: nodeAddr}
-			c.updateAccum(uploadKey, s.Upload)
-
-			downloadKey := accumKey{Email: s.Email, Direction: "download", NodeAddr: nodeAddr}
-			c.updateAccum(downloadKey, s.Download)
-
-			et := totals[s.Email]
-			if et == nil {
-				et = &emailTotals{}
-				totals[s.Email] = et
-			}
-			et.upload += c.accumulators[uploadKey]
-			et.download += c.accumulators[downloadKey]
+	for key, value := range c.accumulators {
+		et := totals[key.Email]
+		if et == nil {
+			et = &emailTotals{}
+			totals[key.Email] = et
+		}
+		if key.Direction == "upload" {
+			et.upload += value
+		} else {
+			et.download += value
 		}
 	}
-
-	c.mu.Unlock()
 
 	// 5. Emit metrics for each user from Panel (Panel is authoritative source).
 	for _, u := range users {
@@ -163,10 +172,68 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 			isOnline = 1.0
 		}
 		ch <- prometheus.MustNewConstMetric(isOnlineDesc, prometheus.GaugeValue, isOnline, email)
+
+		// Per-node series exist only for user/node pairs that have been seen.
+		for _, r := range results {
+			id := strconv.Itoa(r.node.ID)
+			if v, ok := c.accumulators[accumKey{Email: email, Direction: "upload", NodeID: r.node.ID}]; ok {
+				ch <- prometheus.MustNewConstMetric(nodeUpBytesDesc, prometheus.CounterValue, float64(v), email, id, r.node.Name)
+			}
+			if v, ok := c.accumulators[accumKey{Email: email, Direction: "download", NodeID: r.node.ID}]; ok {
+				ch <- prometheus.MustNewConstMetric(nodeDownBytesDesc, prometheus.CounterValue, float64(v), email, id, r.node.Name)
+			}
+		}
 	}
 
 	ch <- prometheus.MustNewConstMetric(scrapeUpDesc, prometheus.GaugeValue, 1)
 	ch <- prometheus.MustNewConstMetric(scrapeDurationDesc, prometheus.GaugeValue, time.Since(start).Seconds())
+}
+
+// pollNodes queries every non-disabled node with bounded concurrency. Nodes that
+// are not connected are returned without being queried.
+func (c *Collector) pollNodes(ctx context.Context, nodes []panel.Node) []nodeResult {
+	results := make([]nodeResult, 0, len(nodes))
+	for _, n := range nodes {
+		if n.Status != "disabled" {
+			results = append(results, nodeResult{node: n})
+		}
+	}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxConcurrentNodes)
+	for i := range results {
+		r := &results[i]
+		if r.node.Status != "connected" {
+			slog.Debug("skipping node", "node", r.node.Name, "status", r.node.Status)
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			nodeCtx, cancel := context.WithTimeout(ctx, c.nodeTimeout)
+			defer cancel()
+
+			endpoint := node.NodeEndpoint{
+				Address:  fmt.Sprintf("%s:%d", r.node.Address, r.node.Port),
+				APIKey:   r.node.APIKey,
+				ServerCA: r.node.ServerCA,
+			}
+			r.stats, r.err = c.nodeClient.GetStats(nodeCtx, endpoint)
+			if r.err != nil {
+				slog.Warn("failed to get stats from node", "node", r.node.Name, "addr", endpoint.Address, "error", r.err)
+				return
+			}
+			slog.Debug("node stats", "node", r.node.Name, "addr", endpoint.Address, "stats_count", len(r.stats))
+			for _, s := range r.stats {
+				slog.Debug("node stat entry", "node", r.node.Name, "email", s.Email, "upload", s.Upload, "download", s.Download)
+			}
+		}()
+	}
+	wg.Wait()
+	return results
 }
 
 // updateAccum updates the accumulator for a key given a new raw value from Xray.

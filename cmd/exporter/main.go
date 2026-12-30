@@ -79,7 +79,7 @@ func main() {
 	nodeClient := node.NewClient(nodeCert)
 
 	// 5. Create collector
-	coll := collector.NewCollector(panelClient, nodeClient, cfg.OnlineThreshold, cfg.ScrapeTimeout)
+	coll := collector.NewCollector(panelClient, nodeClient, cfg.OnlineThreshold, cfg.ScrapeTimeout, cfg.NodeTimeout)
 
 	// 6. Create CUSTOM Prometheus registry (NOT default — avoids Go process metrics)
 	reg := prometheus.NewRegistry()

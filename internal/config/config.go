@@ -15,6 +15,7 @@ type Config struct {
 	ListenAddr      string
 	OnlineThreshold time.Duration
 	ScrapeTimeout   time.Duration
+	NodeTimeout     time.Duration
 
 	PanelBasicUser string
 	PanelBasicPass string
@@ -97,6 +98,18 @@ func LoadFromEnv() (*Config, error) {
 		return nil, fmt.Errorf("invalid SCRAPE_TIMEOUT: %w", err)
 	}
 
+	nodeTimeoutStr := os.Getenv("NODE_TIMEOUT")
+	if nodeTimeoutStr == "" {
+		nodeTimeoutStr = "10s"
+	}
+	nodeTimeout, err := time.ParseDuration(nodeTimeoutStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid NODE_TIMEOUT: %w", err)
+	}
+	if nodeTimeout <= 0 {
+		return nil, fmt.Errorf("invalid NODE_TIMEOUT: must be positive")
+	}
+
 	return &Config{
 		PanelURL:        panelURL,
 		PanelUsername:   panelUsername,
@@ -105,6 +118,7 @@ func LoadFromEnv() (*Config, error) {
 		ListenAddr:      listenAddr,
 		OnlineThreshold: onlineThreshold,
 		ScrapeTimeout:   scrapeTimeout,
+		NodeTimeout:     nodeTimeout,
 		PanelBasicUser:  os.Getenv("PANEL_BASIC_AUTH_USERNAME"),
 		PanelBasicPass:  os.Getenv("PANEL_BASIC_AUTH_PASSWORD"),
 		PanelTLSCert:    os.Getenv("PANEL_TLS_CERT_FILE"),

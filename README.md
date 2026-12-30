@@ -26,6 +26,31 @@ pasarguard_up 1
 # HELP pasarguard_scrape_duration_seconds Duration of the last scrape in seconds
 # TYPE pasarguard_scrape_duration_seconds gauge
 pasarguard_scrape_duration_seconds 0.342
+
+# HELP pasarguard_node_up Whether the node is connected in the Panel and answered the stats request
+# TYPE pasarguard_node_up gauge
+pasarguard_node_up{node="de-1",node_id="1"} 1
+
+# HELP pasarguard_node_user_down_bytes_total Bytes sent to the peer through the node
+# TYPE pasarguard_node_user_down_bytes_total counter
+pasarguard_node_user_down_bytes_total{email="alice",node="de-1",node_id="1"} 982372615
+
+# HELP pasarguard_node_user_up_bytes_total Bytes received from the peer through the node
+# TYPE pasarguard_node_user_up_bytes_total counter
+pasarguard_node_user_up_bytes_total{email="alice",node="de-1",node_id="1"} 52819433
+```
+
+Disabled nodes get no `pasarguard_node_up` series. Per-node traffic series are created only for
+user/node pairs that have been seen, so their number is at most users × nodes.
+
+Example queries:
+
+```promql
+# Node is down
+pasarguard_node_up == 0
+
+# Download rate per node
+sum by (node) (rate(pasarguard_node_user_down_bytes_total[5m]))
 ```
 
 The `email` label contains the human-readable PasarGuard username (not a numeric ID).
@@ -51,6 +76,7 @@ to read-only `users`/`nodes` permissions instead of inheriting the full rights o
 | `LISTEN_ADDR` | No | `:9115` | Address and port the exporter listens on |
 | `ONLINE_THRESHOLD` | No | `2m` | Duration since last `online_at` to consider a user online (Go duration format) |
 | `SCRAPE_TIMEOUT` | No | `30s` | Maximum time for a single scrape to complete (Go duration format) |
+| `NODE_TIMEOUT` | No | `10s` | Maximum time to wait for a single node (nodes are polled in parallel) |
 | `PANEL_BASIC_AUTH_USERNAME` | No | — | HTTP Basic Auth username for Panel requests (e.g. reverse proxy auth) |
 | `PANEL_BASIC_AUTH_PASSWORD` | No | — | HTTP Basic Auth password for Panel requests |
 | `PANEL_TLS_CERT_FILE` | No | — | Path to client certificate PEM file for mTLS with the Panel |
@@ -153,7 +179,7 @@ On each Prometheus scrape (`GET /metrics`):
 1. **Authenticate** with the Panel API — a static API key (recommended, no refresh needed) or username/password (JWT, auto-refreshes on 401).
 2. **Fetch all users** from the Panel (paginated, 100 per page). The user list provides usernames and `online_at` timestamps.
 3. **Discover nodes** from the Panel. Each node entry includes the `api_key` and `server_ca` needed to query it.
-4. **Query each connected node** for per-user Xray traffic stats via gRPC (`NodeService.GetStats`). Unreachable nodes are skipped — they don't fail the entire scrape.
+4. **Query each connected node** for per-user Xray traffic stats via gRPC (`NodeService.GetStats`). Up to 16 nodes are polled in parallel. Unreachable nodes don't fail the entire scrape; they are reported as `pasarguard_node_up 0` and keep their last accumulated traffic.
 5. **Accumulate counters** across scrapes. Because the Panel periodically resets Xray counters (`reset=true`), raw values can drop to zero at any time. The exporter reads with `reset=false` and maintains in-memory accumulators to produce monotonically increasing Prometheus counters.
 6. **Emit metrics** for every user from the Panel's user list, with traffic totals summed across all nodes.
 
